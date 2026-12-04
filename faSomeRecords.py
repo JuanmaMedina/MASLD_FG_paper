@@ -1,145 +1,212 @@
-#!/usr/bin/env python
-# faSomeRecords.py
+#!/usr/bin/env python3
+"""Extract selected records from a FASTA file.
 
-import argparse, textwrap
-import sys
-from re import match
+Requested identifiers must match the complete FASTA header exactly. The leading
+'>' is optional in the request list or on the command line.
+"""
+
+import argparse
 import gzip
-from random import choice
+import sys
+import textwrap
 
-# parse arguments
-parser = argparse.ArgumentParser(prog="FaSomeRecords.py",
-    formatter_class=argparse.RawTextHelpFormatter,
-    description="Retrieves some FASTA records provided a FASTA file and a list or records.",
-    epilog=textwrap.dedent('''\
-Records can be sepcified providing a list file with --list/-l
-or one by one in the command line using --records/-r.
 
-The elements in the list must be an exact match as those in the
-master FASTA file, and may or may not include the ">" character at
-the begining of the header.
+def open_text(filename, mode="r"):
+    """Open a plain-text or gzip-compressed text file."""
+    filename = str(filename)
+    if filename.lower().endswith(".gz"):
+        return gzip.open(filename, mode + "t", encoding="utf-8", newline="")
+    return open(filename, mode, encoding="utf-8", newline="")
 
-Example of list file:
-sequence1
-sequence2
-sequence3
-...
-sequenceN
-'''))
-parser.add_argument(
-'--fasta', '-f', metavar='FASTA_FILE', type=str, required=True,
-help='FASTA file where all the sequences are stored.')
-parser.add_argument(
-'--list', '-l', metavar='LIST', type=str,
-help='file name of the list.')
-parser.add_argument(
-'--records', '-r', metavar='RECORD', nargs="*", type=str,
-help='individual FASTA records.')
-parser.add_argument(
-'--outfile', '-o', default="records.fasta", nargs="?", type=str,
-help='name for output file (default: %(default)s)')
-parser.add_argument(
-'--stdout', '-s', action="store_true", default=False,
-help='if sequences should be printed to screen.')
-parser.add_argument(
-'--keep', '-k', action="store_true", default=False,
-help="keep the order in the list.")
-args = parser.parse_args()
-if args.list == None and args.records == None:
-    parser.print_usage()
-    sys.exit("FaSomeRecords.py: error: argument --list/-l or --records/-r is required")
-if args.list is not None:
-    with open(args.list, "r") as l:
-        heads = l.read().splitlines()
-    if ">" not in heads[0]:
-        heads = [ ">" + h for h in heads ]
-elif args.records is not None:
-    heads = args.records
-    if ">" not in heads[0]:
-        heads = [ ">" + h for h in heads ]
-requested = len(heads)
-joinheads = "|" + "|".join(heads) + "|"
-found = 0
-not_found = []
-if args.keep:
-    store = {}
-    with open(args.fasta, "r") as f:
-        for line in f:
-            if line[0] == ">":
-                if "|" + line[:-1] + "|" in joinheads:
-                    h = line[:-1]
-                    seq = 1
-                    store[h] = ''
-                    found += 1
-                else:
-                    seq = 0
+
+def normalise_header(value):
+    """Return a requested FASTA header with exactly one leading '>'."""
+    value = value.strip()
+    if not value:
+        return None
+    if not value.startswith(">"):
+        value = ">" + value
+    return value
+
+
+def read_requested_headers(list_file=None, records=None):
+    """Read and normalise the requested FASTA headers."""
+    if list_file is not None:
+        with open_text(list_file) as handle:
+            raw_headers = [line.rstrip("\r\n") for line in handle]
+    else:
+        raw_headers = records or []
+
+    headers = [normalise_header(header) for header in raw_headers]
+    headers = [header for header in headers if header is not None]
+    if not headers:
+        raise ValueError("The list of requested FASTA records is empty.")
+    return headers
+
+
+def iter_fasta_records(handle):
+    """Yield (header, original_header_line, sequence_lines) from a FASTA file."""
+    header = None
+    header_line = None
+    sequence_lines = []
+
+    for line in handle:
+        if line.startswith(">"):
+            if header_line is not None:
+                yield header, header_line, sequence_lines
+            header = line.rstrip("\r\n")
+            header_line = line
+            sequence_lines = []
+        elif header_line is not None:
+            sequence_lines.append(line)
+
+    if header_line is not None:
+        yield header, header_line, sequence_lines
+
+
+def write_record(handle, header_line, sequence_lines):
+    handle.write(header_line)
+    handle.writelines(sequence_lines)
+
+
+def report_results(requested, matched_headers, output_count, output_name, to_stdout):
+    """Print a concise summary without contaminating FASTA written to stdout."""
+    report_stream = sys.stderr if to_stdout else sys.stdout
+    missing = [header for header in requested if header not in matched_headers]
+    found_requested = len(requested) - len(missing)
+
+    if found_requested == 0:
+        print("No sequences found", file=report_stream)
+    else:
+        print(
+            "Found {} of {} requested sequence(s).".format(
+                found_requested, len(requested)
+            ),
+            file=report_stream,
+        )
+        if missing:
+            print("Could not find {} requested sequence(s):".format(len(missing)), file=report_stream)
+            for header in missing:
+                print(header, file=report_stream)
+
+    if not to_stdout:
+        print("{} sequence record(s) written to: {}".format(output_count, output_name), file=report_stream)
+
+
+def build_parser():
+    description = (
+        "Retrieve selected FASTA records from a FASTA file. Requested records "
+        "must match the complete FASTA header exactly."
+    )
+    epilog = textwrap.dedent(
+        """\
+        Records can be specified using a list file (--list/-l) or individually
+        on the command line (--records/-r). The leading '>' is optional.
+
+        Example list file:
+            sequence1
+            sequence2
+            sequence3
+
+        Examples:
+            python3 faSomeRecords.py -f all_sequences.fasta -l targets.txt
+            python3 faSomeRecords.py -f all_sequences.fasta -r sequence1 sequence2 --keep
+        """
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="faSomeRecords.py",
+        formatter_class=argparse.RawTextHelpFormatter,
+        description=description,
+        epilog=epilog,
+    )
+    parser.add_argument(
+        "--fasta", "-f", metavar="FASTA_FILE", required=True,
+        help="FASTA file containing the sequences (plain text or .gz).",
+    )
+
+    request_group = parser.add_mutually_exclusive_group(required=True)
+    request_group.add_argument(
+        "--list", "-l", metavar="LIST", type=str,
+        help="File containing one exact FASTA header per line.",
+    )
+    request_group.add_argument(
+        "--records", "-r", metavar="RECORD", nargs="+", type=str,
+        help="One or more exact FASTA headers.",
+    )
+
+    parser.add_argument(
+        "--outfile", "-o", default="records.fasta", metavar="FILE",
+        help="Output file (default: %(default)s). A .gz suffix creates compressed output.",
+    )
+    parser.add_argument(
+        "--stdout", "-s", action="store_true",
+        help="Write FASTA records to standard output.",
+    )
+    parser.add_argument(
+        "--keep", "-k", action="store_true",
+        help="Preserve the order of records in the request list (uses memory to store matches).",
+    )
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    try:
+        requested = read_requested_headers(args.list, args.records)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+    requested_set = set(requested)
+    matched_headers = set()
+    output_count = 0
+
+    try:
+        with open_text(args.fasta) as fasta_handle:
+            if args.keep:
+                # Store only requested records, then write them in request order.
+                stored_records = {}
+                for header, header_line, sequence_lines in iter_fasta_records(fasta_handle):
+                    if header in requested_set:
+                        stored_records[header] = (header_line, sequence_lines)
+                        matched_headers.add(header)
+
+                output_handle = sys.stdout if args.stdout else open_text(args.outfile, "w")
+                try:
+                    for header in requested:
+                        record = stored_records.get(header)
+                        if record is not None:
+                            write_record(output_handle, record[0], record[1])
+                            output_count += 1
+                finally:
+                    if not args.stdout:
+                        output_handle.close()
+
             else:
-                if seq == 1:
-                    store[h] += line
-    if found == 0:
-        print "No sequences found"
-    else:
-        if args.stdout:
-            for h in heads:
-                if store.get(h):
-                    sys.stdout.write(h+"\n"+store[h])
-                else:
-                    sys.stdout.write(h+"\n"+"#not found\n")
-                    not_found += [h]
-        else:
-            with open(args.outfile, "w") as o:
-                for h in heads:
-                    if store.get(h):
-                        o.write(h+"\n"+store[h])
-                    else:
-                        sys.stdout.write(h+"\n"+"#not found\n")
-                        not_found += [h]
-            print "Found {} sequence(s)".format(found)
-            if found > requested:
-                print "Found {} sequence(s) more than requested".format(found-requested)
-            elif requested > found:
-                print "Could not find {} sequence(s)".format(requested-found)
-                print "\n".join(not_found)
-            print "Sequences saved to: "+args.outfile
-else:
-    if args.stdout:
-        with open(args.fasta, "r") as f:
-            for line in f:
-                if line[0] == ">":
-                    if "|" + line[:-1] + "|" in joinheads:
-                        seq = 1
-                        sys.stdout.write(line)
-                        found += 1
-                    else:
-                        not_found += [line[:-1]]
-                        seq = 0
-                else:
-                    if seq == 1:
-                        sys.stdout.write(line)
-        if found == 0:
-            print "No sequences found"
-    else:
-        with open(args.outfile, "w") as o:
-            with open(args.fasta, "r") as f:
-                for line in f:
-                    if line[0] == ">":
-                        if "|" + line[:-1] + "|" in joinheads:
-                            seq = 1
-                            o.write(line)
-                            found += 1
-                        else:
-                            not_found += [line[1:-1]]
-                            seq = 0
-                    else:
-                        if seq == 1:
-                            o.write(line)
-        if found == 0:
-            print "No sequences found"
-        else:
-            print "Found {} sequence(s)".format(found)
-            if found > requested:
-                print "Found {} sequence(s) more than requested".format(found-requested)
-            elif requested > found:
-                print "Could not find {} sequence(s)".format(requested-found)
-                print "\n".join(not_found)
-            print "Sequences saved to "+args.outfile
+                output_handle = sys.stdout if args.stdout else open_text(args.outfile, "w")
+                try:
+                    for header, header_line, sequence_lines in iter_fasta_records(fasta_handle):
+                        if header in requested_set:
+                            write_record(output_handle, header_line, sequence_lines)
+                            matched_headers.add(header)
+                            output_count += 1
+                finally:
+                    if not args.stdout:
+                        output_handle.close()
+
+    except OSError as error:
+        parser.error(str(error))
+
+    report_results(
+        requested=requested,
+        matched_headers=matched_headers,
+        output_count=output_count,
+        output_name=args.outfile,
+        to_stdout=args.stdout,
+    )
+
+
+if __name__ == "__main__":
+    main()
